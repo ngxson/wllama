@@ -173,3 +173,121 @@ test.sequential(
     await manager.clear();
   }
 );
+
+test.sequential('COS cannot write at an offset', async () => {
+  const backend = new COSBackend();
+  const { buf, sha256 } = await randomBufAndHash();
+  const hint = { sha256 };
+  const key = 'test-offset';
+
+  expect(backend.canWriteAt(hint)).toBe(false);
+  expect(backend.canWriteAt()).toBe(true);
+  await expect(backend.write(key, bufStream(buf), hint, 10)).rejects.toThrow();
+  expect(() => backend.openWriter(key, 0, hint)).toThrow();
+});
+
+test.sequential('other COS write errors are thrown', async () => {
+  (navigator as any).crossOriginStorage = {
+    getFileHandle: () =>
+      Promise.reject(new DOMException('Disk full', 'QuotaExceededError')),
+  };
+  const backend = new COSBackend();
+  const { buf, sha256 } = await randomBufAndHash();
+  const key = 'test-quota';
+
+  await expect(
+    backend.write(key, bufStream(buf), { sha256 })
+  ).rejects.toMatchObject({ name: 'QuotaExceededError' });
+  expect(await new OPFSBackend().getSize(key)).toBe(-1);
+  // COS is still used
+  expect(backend.canWriteAt({ sha256 })).toBe(false);
+});
+
+test.sequential('read with hint falls back to OPFS if not in COS', async () => {
+  const backend = new COSBackend();
+  const { buf, sha256 } = await randomBufAndHash();
+  const hint = { sha256 };
+  const key = 'test-opfs-fallback';
+
+  await backend.write(key, bufStream(buf));
+  const blob = await backend.read(key, hint);
+  expect(new Uint8Array(await blob!.arrayBuffer())).toEqual(buf);
+  expect(await backend.getSize(key, hint)).toBe(buf.byteLength);
+
+  await backend.delete(key);
+});
+
+test.sequential('read falls back to OPFS when COS is not allowed', async () => {
+  let calls = 0;
+  (navigator as any).crossOriginStorage = {
+    getFileHandle: () => {
+      calls++;
+      return Promise.reject(new DOMException('Not allowed', 'NotAllowedError'));
+    },
+  };
+  const backend = new COSBackend();
+  const { buf, sha256 } = await randomBufAndHash();
+  const hint = { sha256 };
+  const key = 'test-read-not-allowed';
+
+  await backend.write(key, bufStream(buf));
+  const blob = await backend.read(key, hint);
+  expect(new Uint8Array(await blob!.arrayBuffer())).toEqual(buf);
+
+  // the next calls skip COS
+  expect(await backend.getSize(key, hint)).toBe(buf.byteLength);
+  expect(backend.canWriteAt(hint)).toBe(true);
+  expect(calls).toBe(1);
+
+  await backend.delete(key);
+});
+
+test.sequential(
+  'model in COS from another origin is not downloaded again',
+  async () => {
+    const manager = new ModelManager({
+      cacheManager: new CacheManager([new COSBackend()]),
+    });
+    await manager.clear();
+    const model = await manager.downloadModel(TINY_MODEL);
+    const fileKey = await manager.cacheManager.getNameFromURL(TINY_MODEL);
+
+    // another origin has only the COS file, not the metadata
+    await new OPFSBackend().delete(`__metadata__${fileKey}`);
+    expect(await manager.cacheManager.list()).toEqual([]);
+
+    let gets = 0;
+    const fetchOrig = globalThis.fetch;
+    globalThis.fetch = (input, init) => {
+      if (String(input) === TINY_MODEL && (init?.method ?? 'GET') !== 'HEAD')
+        gets++;
+      return fetchOrig(input, init);
+    };
+    try {
+      const model2 = await manager.downloadModel(TINY_MODEL);
+      expect(model2.validate()).toBe('valid');
+      expect(model2.size).toBe(model.size);
+    } finally {
+      globalThis.fetch = fetchOrig;
+    }
+    expect(gets).toBe(0);
+
+    await manager.clear();
+  }
+);
+
+test.sequential('list skips a file that is gone from COS', async () => {
+  const manager = new ModelManager({
+    cacheManager: new CacheManager([new COSBackend()]),
+  });
+  await manager.clear();
+  await manager.downloadModel(TINY_MODEL);
+  const fileKey = await manager.cacheManager.getNameFromURL(TINY_MODEL);
+
+  // the browser can drop COS files
+  mockCOS();
+  const list = await manager.cacheManager.list();
+  expect(list.find((e) => e.name === fileKey)).toBeUndefined();
+
+  await new OPFSBackend().delete(`__metadata__${fileKey}`);
+});
