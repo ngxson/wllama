@@ -12,7 +12,7 @@ export interface LoadModelParams {
   token_embd_on_gpu?: boolean;
   // MoE models: keep the experts on the CPU, same as --cpu-moe of llama.cpp (default: false). Not used with rpc workers
   moe_cpu?: boolean;
-  // MoE models: GPU cache in MiB for the experts on the CPU, same as --moe-cache-mib of llama.cpp (default: 0, disabled)
+  // MoE models: GPU cache in MiB for the experts on the CPU, same as --moe-cache-mib of llama.cpp (default: 0, disabled; max 4095)
   // the experts that a token uses are uploaded to the cache when they are not in it
   moe_cache_mib?: number;
   // number of extra wasm instances (rpc workers) that hold a part of the model, each one has its own 4GB memory

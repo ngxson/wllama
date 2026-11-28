@@ -914,7 +914,13 @@ struct wllama_context
     if (req.n_gpu_layers.not_null())
       params.n_gpu_layers = req.n_gpu_layers.value;
     if (req.moe_cache_mib.not_null())
-      params.moe_cache_size = (size_t)req.moe_cache_mib.value * 1024 * 1024;
+    {
+      // size_t is 32-bit on wasm32
+      const int mib = req.moe_cache_mib.value;
+      if (mib < 0 || (uint64_t)mib * 1024 * 1024 > SIZE_MAX)
+        throw std::runtime_error("Invalid moe_cache_mib: " + std::to_string(mib) + ", expected 0 to 4095");
+      params.moe_cache_size = (size_t)mib * 1024 * 1024;
+    }
     if (req.model_alias.not_null())
       params.model_alias.insert(req.model_alias.value);
 
