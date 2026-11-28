@@ -151,12 +151,21 @@ test.sequential(
           )
         ),
     };
+    const backend = new COSBackend();
+    const canWriteAt = backend.canWriteAt.bind(backend);
+    const resumable: boolean[] = [];
+    backend.canWriteAt = (hint) => {
+      resumable.push(canWriteAt(hint));
+      return resumable[resumable.length - 1];
+    };
     const manager = new ModelManager({
-      cacheManager: new CacheManager([new COSBackend()]),
+      cacheManager: new CacheManager([backend]),
     });
     await manager.clear();
     const model = await manager.downloadModel(TINY_MODEL);
     expect(model.validate()).toBe('valid');
+    // the first download can resume too
+    expect(resumable[0]).toBe(true);
 
     const fileKey = await manager.cacheManager.getNameFromURL(TINY_MODEL);
     expect(await new OPFSBackend().getSize(fileKey)).toBe(model.size);
