@@ -171,6 +171,16 @@ set_source_files_properties(cpp/wllama.cpp PROPERTIES
     COMPILE_DEFINITIONS "LIBLLAMA_VERSION=\"b${LIBLLAMA_BUILD_NUMBER}-${LIBLLAMA_COMMIT}\"")
 target_link_libraries(wllama PRIVATE ggml llama mtmd ${CMAKE_THREAD_LIBS_INIT})
 
+# optimize for size outside of ggml: the hot path is in the ggml kernels, they keep -O3
+target_compile_options(llama PRIVATE -Os)
+target_compile_options(mtmd PRIVATE -Os)
+target_compile_options(wllama PRIVATE -Os)
+# samplers loop over the whole vocab on each token
+set_source_files_properties(llama.cpp/src/llama-sampler.cpp TARGET_DIRECTORY llama PROPERTIES COMPILE_OPTIONS -O3)
+set_source_files_properties(llama.cpp/common/sampling.cpp PROPERTIES COMPILE_OPTIONS -O3)
+# image resize
+set_source_files_properties(llama.cpp/tools/mtmd/mtmd-image.cpp TARGET_DIRECTORY mtmd PROPERTIES COMPILE_OPTIONS -O3)
+
 if (GGML_WEBGPU)
     # patches for ggml-webgpu, see "Patches" in README-dev.md
     if (EMDAWNWEBGPU_DIR)
