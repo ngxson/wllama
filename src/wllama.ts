@@ -786,8 +786,8 @@ export class Wllama {
       loadResult = await proxy.wllamaAction('load', {
         _name: 'load_req',
         log_level: logLevel,
-        // if async read is not supported, use mmap; refer to README-dev.md for more details
-        use_mmap: !canUseAsyncFileRead(workerResources.compat),
+        // model files are read from JS, there is no file to mmap; refer to README-dev.md for more details
+        use_mmap: false,
         use_mlock: false,
         n_gpu_layers: params.n_gpu_layers ?? 99999,
         token_embd_on_gpu: params.token_embd_on_gpu ?? true,
@@ -1463,7 +1463,7 @@ export class Wllama {
     for (const w of rpcWorkers) await w.wllamaExit();
   }
 
-  // without async file reads (no JSPI, not compat), the whole model is copied into the main wasm (mmap), so rpc workers cannot help
+  // rpc workers are only supported with async file reads (JSPI or compat)
   private static RPC_NEEDS_ASYNC_READ =
     'The model does not fit in one wasm instance (4GB): rpc workers need a browser with JSPI, or the compat build (see setCompat)';
 

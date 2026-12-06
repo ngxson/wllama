@@ -1,13 +1,19 @@
 // Patches for upstream code, applied at link time with -Wl,--wrap. See "Patches" in README-dev.md
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE // fopencookie
+#endif
+
 #include <emscripten/emscripten.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -108,21 +114,13 @@ extern "C" mtmd_context *__wrap_mtmd_init_from_file(const char *mmproj_fname, co
 }
 
 //
-// file read: read model files from JS, see "Async file read" in README-dev.md
+// files: there is no emscripten FS. Model files are read from JS, other files are kept in memory. See "File access" in README-dev.md
 //
-
-static std::map<FILE *, std::string> s_file_path_map;
 
 namespace wllama_fs
 {
   bool ready = false;
   bool use_async = false;
-
-  static const size_t CACHE_SIZE = 1024 * 1024; // 1 MB read-ahead
-
-  std::vector<uint8_t> cache_data;
-  off_t cache_start = 0;
-  FILE *cache_file = nullptr;
 
   void make_sure_ready()
   {
@@ -130,18 +128,6 @@ namespace wllama_fs
       return;
     use_async = getenv("USE_ASYNC_FILE") != nullptr;
     ready = true;
-  }
-
-  size_t try_cache(FILE *f, char *ptr, size_t req_bytes, off_t fpos)
-  {
-    if (f != cache_file || cache_data.empty())
-      return 0;
-    if (fpos >= cache_start && fpos + (off_t)req_bytes <= cache_start + (off_t)cache_data.size())
-    {
-      memcpy(ptr, cache_data.data() + (fpos - cache_start), req_bytes);
-      return req_bytes;
-    }
-    return 0;
   }
 }
 
@@ -159,109 +145,166 @@ EM_ASYNC_JS(size_t, js_file_read_impl, (const char *path_ptr, double offset, dou
   return await _wllama_js_file_read(UTF8ToString(Number(path_ptr)), offset, req_size, out_ptr);
 });
 
-static size_t js_file_read(const char *path, off_t offset, size_t req_size, void *out_ptr)
+// without async read (no JSPI, not compat), the worker reads the Blob with FileReaderSync. Returns -1 on error
+EM_JS(double, js_file_read_sync_impl, (const char *path_ptr, double offset, double req_size, double out_ptr), {
+  return _wllama_js_file_read_sync(UTF8ToString(Number(path_ptr)), offset, req_size, out_ptr);
+});
+
+// -1 if JS does not have this file
+EM_JS(double, js_file_size_impl, (const char *path_ptr), {
+  return _wllama_js_file_size(UTF8ToString(Number(path_ptr)));
+});
+
+static ssize_t js_file_read(const std::string &path, off_t offset, size_t req_size, void *out_ptr)
 {
-  return js_file_read_impl(path, (double)offset, (double)req_size, (double)(uintptr_t)out_ptr);
+  if (wllama_fs::use_async)
+    return (ssize_t)js_file_read_impl(path.c_str(), (double)offset, (double)req_size, (double)(uintptr_t)out_ptr);
+  return (ssize_t)js_file_read_sync_impl(path.c_str(), (double)offset, (double)req_size, (double)(uintptr_t)out_ptr);
+}
+
+// cookie of the FILE that fopen returns: a model file in JS (data is null), or a file in memory
+struct wllama_file
+{
+  std::string path;
+  off_t size = 0; // size of the model file
+  std::shared_ptr<std::vector<char>> data;
+  off_t pos = 0;
+  bool append = false;
+  // read-ahead of small reads from JS
+  std::vector<char> cache;
+  off_t cache_start = 0;
+
+  off_t get_size() const { return data ? (off_t)data->size() : size; }
+};
+
+static const size_t JS_CACHE_SIZE = 1024 * 1024;
+
+static std::map<std::string, std::shared_ptr<std::vector<char>>> s_mem_files;
+
+static ssize_t wllama_file_read(void *cookie, char *buf, size_t len)
+{
+  auto *f = (wllama_file *)cookie;
+  // the return value is a ssize_t, fread calls again for the rest
+  len = std::min({len, (size_t)1 << 30, (size_t)std::max<off_t>(0, f->get_size() - f->pos)});
+  if (len == 0)
+    return 0;
+  if (f->data)
+  {
+    memcpy(buf, f->data->data() + f->pos, len);
+    f->pos += len;
+    return len;
+  }
+
+  // large reads (>= 1 MB): write directly into buf, skip the cache
+  if (len >= JS_CACHE_SIZE)
+  {
+    ssize_t n = js_file_read(f->path, f->pos, len, buf);
+    if (n > 0)
+      f->pos += n;
+    return n;
+  }
+
+  // small reads: read a full block from JS if the cache does not have them
+  if (f->pos < f->cache_start || f->pos + (off_t)len > f->cache_start + (off_t)f->cache.size())
+  {
+    f->cache.resize(JS_CACHE_SIZE);
+    ssize_t n = js_file_read(f->path, f->pos, JS_CACHE_SIZE, f->cache.data());
+    f->cache.resize(std::max<ssize_t>(n, 0));
+    f->cache_start = f->pos;
+    if (n <= 0)
+      return n;
+    len = std::min(len, (size_t)n);
+  }
+  memcpy(buf, f->cache.data() + (f->pos - f->cache_start), len);
+  f->pos += len;
+  return len;
+}
+
+static ssize_t wllama_file_write(void *cookie, const char *buf, size_t len)
+{
+  auto *f = (wllama_file *)cookie;
+  if (!f->data)
+  {
+    errno = EBADF;
+    return -1;
+  }
+  if (f->append)
+    f->pos = f->data->size();
+  if ((size_t)f->pos + len > f->data->size())
+    f->data->resize(f->pos + len);
+  memcpy(f->data->data() + f->pos, buf, len);
+  f->pos += len;
+  return len;
+}
+
+static int wllama_file_seek(void *cookie, off_t *offset, int whence)
+{
+  auto *f = (wllama_file *)cookie;
+  off_t base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? f->pos : f->get_size();
+  if (base + *offset < 0)
+  {
+    errno = EINVAL;
+    return -1;
+  }
+  f->pos = *offset = base + *offset;
+  return 0;
+}
+
+static int wllama_file_close(void *cookie)
+{
+  delete (wllama_file *)cookie;
+  return 0;
 }
 
 extern "C"
 {
-  FILE *__real_fopen(const char *path, const char *mode);
-  int __real_fclose(FILE *f);
-  size_t __real_fread(void *ptr, size_t size, size_t nmemb, FILE *f);
-  int __real_fseek(FILE *f, long offset, int whence);
-  long __real_ftell(FILE *f);
-
   FILE *__wrap_fopen(const char *path, const char *mode)
   {
     wllama_fs::make_sure_ready();
-    FILE *f = __real_fopen(path, mode);
-    // JS has the model files only, other files are read from MEMFS
-    if (f && (strncmp(path, "models/", 7) == 0 || strncmp(path, "/models/", 8) == 0))
+    auto f = std::make_unique<wllama_file>();
+    f->path = path;
+    const bool is_model = strncmp(path, "models/", 7) == 0 || strncmp(path, "/models/", 8) == 0;
+    if (is_model)
     {
-      s_file_path_map[f] = path;
+      // JS has the model files only, they are read-only
+      const double size = js_file_size_impl(path);
+      if (size < 0 || mode[0] != 'r' || strchr(mode, '+'))
+      {
+        errno = size < 0 ? ENOENT : EACCES;
+        return nullptr;
+      }
+      f->size = (off_t)size;
     }
-    return f;
-  }
-
-  int __wrap_fclose(FILE *f)
-  {
-    if (wllama_fs::cache_file == f)
+    else
     {
-      wllama_fs::cache_file = nullptr;
-      wllama_fs::cache_data.clear();
+      auto it = s_mem_files.find(path);
+      if (mode[0] == 'r' && it == s_mem_files.end())
+      {
+        errno = ENOENT;
+        return nullptr;
+      }
+      if (mode[0] == 'w' || it == s_mem_files.end())
+        it = s_mem_files.insert_or_assign(path, std::make_shared<std::vector<char>>()).first;
+      f->data = it->second;
+      f->append = mode[0] == 'a';
     }
-    s_file_path_map.erase(f);
-    return __real_fclose(f);
+
+    FILE *fp = fopencookie(f.get(), mode, {wllama_file_read, wllama_file_write, wllama_file_seek, wllama_file_close});
+    if (!fp)
+      return nullptr;
+    f.release();
+    // no stdio buffer: reads reach the cookie with their own size, the cookie has its own cache
+    if (is_model)
+      setvbuf(fp, nullptr, _IONBF, 0);
+    return fp;
   }
 
-  int __wrap_fseek(FILE *f, long offset, int whence)
+  int __wrap_remove(const char *path)
   {
-    return __real_fseek(f, offset, whence);
-  }
-
-  long __wrap_ftell(FILE *f)
-  {
-    return __real_ftell(f);
-  }
-
-  size_t __wrap_fread(void *ptr, size_t size, size_t nmemb, FILE *f)
-  {
-    wllama_fs::make_sure_ready();
-    if (!wllama_fs::use_async)
-      return __real_fread(ptr, size, nmemb, f);
-
-    auto nit = s_file_path_map.find(f);
-    if (nit == s_file_path_map.end())
-      return __real_fread(ptr, size, nmemb, f);
-
-    size_t req_bytes = size * nmemb;
-    if (req_bytes == 0)
+    if (s_mem_files.erase(path))
       return 0;
-
-    // ftello and fseeko use 64-bit off_t; ftell and fseek use long, which is 32-bit on wasm32 and fails past 2GB
-    off_t fpos = ftello(f);
-    if (fpos < 0)
-      return 0;
-
-    // Large reads (>= 1 MB): write directly into ptr, skip cache entirely.
-    if (req_bytes >= wllama_fs::CACHE_SIZE)
-    {
-      size_t actual = (size_t)js_file_read(
-          nit->second.c_str(), fpos, req_bytes, ptr);
-      if (actual == 0)
-        return 0;
-      size_t copy_bytes = std::min(req_bytes, actual);
-      fseeko(f, fpos + (off_t)copy_bytes, SEEK_SET);
-      return copy_bytes / size;
-    }
-
-    // Small reads: try cache first.
-    size_t cached = wllama_fs::try_cache(f, (char *)ptr, req_bytes, fpos);
-    if (cached == req_bytes)
-    {
-      fseeko(f, fpos + (off_t)req_bytes, SEEK_SET);
-      return nmemb;
-    }
-
-    // Cache miss: fetch a full CACHE_SIZE block from main thread.
-    wllama_fs::cache_data.resize(wllama_fs::CACHE_SIZE);
-    size_t actual = (size_t)js_file_read(
-        nit->second.c_str(), fpos, wllama_fs::CACHE_SIZE,
-        wllama_fs::cache_data.data());
-
-    wllama_fs::cache_data.resize(actual);
-    wllama_fs::cache_file  = f;
-    wllama_fs::cache_start = fpos;
-
-    if (actual == 0)
-      return 0;
-
-    size_t copy_bytes = std::min(req_bytes, actual);
-    memcpy(ptr, wllama_fs::cache_data.data(), copy_bytes);
-    fseeko(f, fpos + (off_t)copy_bytes, SEEK_SET);
-
-    return copy_bytes / size;
+    errno = ENOENT;
+    return -1;
   }
 }
 
