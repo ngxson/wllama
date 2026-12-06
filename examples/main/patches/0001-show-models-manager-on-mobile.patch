@@ -6,8 +6,8 @@
  
 -	// the models manager stays desktop-only: a phone picks its models in the selector; a phone
 +	// wllama: the models manager is shown on a phone too, it is where the models are downloaded; a phone
- 	// reaches search from the round key at the top of the sidebar instead. Models and MCP
- 	// wait behind their settings
+ 	// reaches search from the round key at the top of the sidebar instead. Models and Settings wait
+ 	// behind their settings
  	const actions = $derived(
 @@ -37,7 +37,7 @@
  			(item) =>
