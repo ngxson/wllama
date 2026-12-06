@@ -1203,9 +1203,81 @@ const testReadBigFile = async (compat: boolean) => {
   await wllama.exit();
 };
 
-// without JSPI, the default build copies the whole file into wasm memory
+// without JSPI, the worker reads a real Blob, BigPatternBlob is not one
 test.skipIf(!isSupportJSPI()).sequential('reads a file past 2GB', async () => {
   await testReadBigFile(false);
+});
+
+// without JSPI and without compat (Firefox without JSPI), the worker reads the Blob with FileReaderSync
+const loadWithoutJSPI = async (
+  load: (wllama: Wllama) => Promise<void>
+): Promise<{ wllama: Wllama; logs: string[] }> => {
+  const logs: string[] = [];
+  const log = (...args: any[]) => logs.push(args.join(' '));
+  const logger = { debug: log, log, warn: log, error: log };
+  const wllama = createWllama(CONFIG_PATHS, { logger });
+  const jspi = (WebAssembly as any).Suspending;
+  delete (WebAssembly as any).Suspending;
+  try {
+    await load(wllama);
+  } finally {
+    if (jspi) (WebAssembly as any).Suspending = jspi;
+  }
+  return { wllama, logs };
+};
+
+test
+  .skipIf(__COMPAT__)
+  .sequential('reads model files without JSPI', async () => {
+    const complete = (wllama: Wllama) =>
+      wllama.createCompletion({
+        prompt: 'Once upon a time',
+        max_tokens: 10,
+        temperature: 0,
+        seed: 42,
+      });
+    const ref = createWllama();
+    await ref.loadModelFromUrl(SPLIT_MODEL, { n_ctx: 1024 });
+    const refText = (await complete(ref)).choices[0].text;
+    await ref.exit();
+
+    // split model from the OPFS cache
+    const { wllama, logs } = await loadWithoutJSPI((w) =>
+      w.loadModelFromUrl(SPLIT_MODEL, { n_ctx: 1024 })
+    );
+    expect(logs.some((l) => l.includes('Using async file read'))).toBe(false);
+    expect((await complete(wllama)).choices[0].text).toBe(refText);
+    // the slot state is a file in memory
+    const state = await wllama.saveSlotState();
+    expect(await wllama.restoreSlotState(state)).toBeGreaterThan(0);
+    await wllama.exit();
+
+    // a Blob in memory, not from the OPFS cache
+    const blob = new Blob([await (await fetch(TINY_MODEL)).arrayBuffer()]);
+    const mem = await loadWithoutJSPI((w) =>
+      w.loadModel([blob], { n_ctx: 1024 })
+    );
+    expect((await complete(mem.wllama)).choices[0].text.length).toBeGreaterThan(
+      0
+    );
+    await mem.wllama.exit();
+  });
+
+test.skipIf(__COMPAT__).sequential('takes an image without JSPI', async () => {
+  const { wllama } = await loadWithoutJSPI((w) =>
+    w.loadModelFromUrl(VISION_MODEL, { n_ctx: 1024 })
+  );
+  const res = await wllama.createChatCompletion({
+    messages: [
+      {
+        role: 'user',
+        content: [{ type: 'image', data: await createTestImage('red') }],
+      },
+    ],
+    max_tokens: 4,
+  });
+  expect(res.usage!.prompt_tokens).toBeGreaterThan(4);
+  await wllama.exit();
 });
 
 // compat wasm is not built on CI, run it locally after a full build

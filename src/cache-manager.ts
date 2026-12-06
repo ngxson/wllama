@@ -153,13 +153,14 @@ export class CacheManager {
     // file is already in COS (avoids opening a connection just to cancel it).
     const sha256 = await getHFFileSHA256(url, options.headers ?? {});
     const hint = sha256 ? { sha256 } : undefined;
-    const canResume = this.sb.canWriteAt?.(hint) ?? false;
 
     // a partial file left by an interrupted download, continue it from here
     let offset = 0;
     let etag = ''; // exact ETag of the bytes on disk
 
     const cachedSize = await this.sb.getSize(fileKey, hint);
+    // after getSize: it can find that COS is blocked
+    const canResume = this.sb.canWriteAt?.(hint) ?? false;
     if (cachedSize !== -1) {
       const metadata = await this.readMetadata(fileKey);
       if (
@@ -646,6 +647,13 @@ export class CacheManager {
           },
         });
       }
+    }
+    // a file stored by its hash (COS) is not in the list, only its metadata is
+    for (const [name, metadata] of Object.entries(metadataMap)) {
+      const hint = hintFromMetadata(metadata);
+      if (!hint || result.some((e) => e.name === name)) continue;
+      const size = await this.sb.getSize(name, hint);
+      if (size !== -1) result.push({ name, size, metadata });
     }
     return result;
   }

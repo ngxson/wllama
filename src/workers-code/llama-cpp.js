@@ -143,126 +143,15 @@ const getWasmMemory = () => {
 };
 
 //////////////////////////////////////////////////////////////
-// HEAPFS PATCH
+// MODEL FILES
 //////////////////////////////////////////////////////////////
 
-/**
- * By default, emscripten uses memfs. The way it works is by
- * allocating new Uint8Array in javascript heap. This is not good
- * because it requires files to be copied to wasm heap each time
- * a file is read.
- *
- * HeapFS is an alternative, which resolves this problem by
- * allocating space for file directly inside wasm heap. This
- * allows us to mmap without doing any copy.
- *
- * For llama.cpp, this is great because we use MAP_SHARED
- *
- * Ref: https://github.com/ngxson/wllama/pull/39
- * Ref: https://github.com/emscripten-core/emscripten/blob/main/src/library_memfs.js
- */
+// name -> { size, blob }. The worker has the blob only without async read, see _wllama_js_file_read_sync
+const fsFiles = {};
 
-const fsNameToFile = {}; // map Name => File
-const fsIdToFile = {}; // map ID => File
-let currFileId = 0;
-
-// Patch and redirect memfs calls to wllama
-const patchHeapFS = () => {
-  const m = Module;
-  // save functions
-  m.MEMFS.stream_ops._read = m.MEMFS.stream_ops.read;
-  m.MEMFS.stream_ops._write = m.MEMFS.stream_ops.write;
-  m.MEMFS.stream_ops._llseek = m.MEMFS.stream_ops.llseek;
-  m.MEMFS.stream_ops._allocate = m.MEMFS.stream_ops.allocate;
-  m.MEMFS.stream_ops._mmap = m.MEMFS.stream_ops.mmap;
-  m.MEMFS.stream_ops._msync = m.MEMFS.stream_ops.msync;
-
-  const patchStream = (stream) => {
-    const name = stream.node.name;
-    if (fsNameToFile[name]) {
-      const f = fsNameToFile[name];
-      const ptr = Number(f.ptr);
-      stream.node.contents = getHeapU8().subarray(ptr, ptr + f.size);
-      stream.node.usedBytes = f.size;
-    }
-  };
-
-  // replace "read" functions
-  m.MEMFS.stream_ops.read = function (
-    stream,
-    buffer,
-    offset,
-    length,
-    position
-  ) {
-    patchStream(stream);
-    return m.MEMFS.stream_ops._read(stream, buffer, offset, length, position);
-  };
-  m.MEMFS.ops_table.file.stream.read = m.MEMFS.stream_ops.read;
-
-  // replace "llseek" functions
-  m.MEMFS.stream_ops.llseek = function (stream, offset, whence) {
-    patchStream(stream);
-    return m.MEMFS.stream_ops._llseek(stream, offset, whence);
-  };
-  m.MEMFS.ops_table.file.stream.llseek = m.MEMFS.stream_ops.llseek;
-
-  // replace "mmap" functions
-  m.MEMFS.stream_ops.mmap = function (stream, length, position, prot, flags) {
-    patchStream(stream);
-    const name = stream.node.name;
-    if (fsNameToFile[name]) {
-      const f = fsNameToFile[name];
-      const mmapPtr = f.ptr + position;
-      return {
-        ptr: mmapPtr,
-        allocated: false,
-      };
-    } else {
-      return m.MEMFS.stream_ops._mmap(stream, length, position, prot, flags);
-    }
-  };
-  m.MEMFS.ops_table.file.stream.mmap = m.MEMFS.stream_ops.mmap;
-
-  // mount FS
-  m.FS.mkdir('/models');
-  m.FS.mount(m.MEMFS, { root: '.' }, '/models');
-};
-
-// Allocate a new file in wllama heapfs, returns file ID
-const heapfsAlloc = (name, size, allocBuffer) => {
-  if (size < 1) {
-    throw new Error('File size must be bigger than 0');
-  }
-  const m = Module;
-  // >>> 0: a wasm32 pointer above 2GB arrives as a negative number
-  const ptr = allocBuffer ? m.mmapAlloc(size) >>> 0 : 0;
-  const file = {
-    ptr: ptr,
-    size: size,
-    id: currFileId++,
-  };
-  fsIdToFile[file.id] = file;
-  fsNameToFile[name] = file;
-  return file.id;
-};
-
-// Add new file to wllama heapfs, return number of written bytes
-const heapfsWrite = (id, buffer, offset) => {
-  if (fsIdToFile[id]) {
-    const { ptr, size } = fsIdToFile[id];
-    const afterWriteByte = offset + buffer.byteLength;
-    if (afterWriteByte > size) {
-      throw new Error(
-        `File ID ${id} write out of bound, afterWriteByte = ${afterWriteByte} while size = ${size}`
-      );
-    }
-    getHeapU8().set(buffer, Number(ptr) + offset);
-    return buffer.byteLength;
-  } else {
-    throw new Error(`File ID ${id} not found in heapfs`);
-  }
-};
+// Called from EM_JS stub in cpp/wllama-patch.cpp, returns -1 if there is no such file
+const _wllama_js_file_size = (path) =>
+  fsFiles[_stripModelsPrefix(path)]?.size ?? -1;
 
 //////////////////////////////////////////////////////////////
 // ASYNC FILE READ
@@ -396,6 +285,31 @@ const readFileBytes = async (name, offset, req_size) => {
     pendingReadReject = null;
   }
   return new Uint8Array(data);
+};
+
+// Called from EM_JS stub in cpp/wllama-patch.cpp. Without async read (no JSPI, not compat), the wasm cannot wait for the main thread,
+// so the worker reads the Blob itself. Returns the number of bytes read, or -1 on error
+const _wllama_js_file_read_sync = (path, offset, req_size, out_ptr) => {
+  const name = _stripModelsPrefix(path);
+  try {
+    const reader = new FileReaderSync();
+    const blob = fsFiles[name].blob;
+    let total = 0;
+    while (total < req_size) {
+      const pos = offset + total;
+      const size = Math.min(READ_CHUNK, req_size - total);
+      const bytes = new Uint8Array(
+        reader.readAsArrayBuffer(blob.slice(pos, pos + size))
+      );
+      getHeapU8().set(bytes, out_ptr + total);
+      total += bytes.length;
+      if (bytes.length < size) break; // end of file
+    }
+    return total;
+  } catch (err) {
+    msg({ verb: 'console.error', args: [`Cannot read ${name}: ${err}`] });
+    return -1;
+  }
 };
 
 //////////////////////////////////////////////////////////////
@@ -568,8 +482,6 @@ onmessage = async (e) => {
       };
       Module.onRuntimeInitialized = () => {
         // async call once module is ready
-        // init FS
-        patchHeapFS();
         // init cwrap
         const pointer = 'number';
         // TODO: note sure why emscripten cannot bind if there is only 1 argument
@@ -601,48 +513,18 @@ onmessage = async (e) => {
     return;
   }
 
-  if (verb === 'fs.alloc') {
-    const argFilename = args[0];
-    const argSize = args[1];
-    const argAllocBuffer = args[2];
-    if (args[3]) {
+  if (verb === 'fs.add') {
+    const [argFilename, argSize, argBlob, argOpfsPath] = args;
+    fsFiles[argFilename] = { size: argSize, blob: argBlob };
+    if (argOpfsPath) {
       opfsFiles[argFilename] = {
-        path: args[3],
+        path: argOpfsPath,
         size: argSize,
         access: null,
         failed: false,
       };
     }
-    try {
-      // create blank file
-      const emptyBuffer = new ArrayBuffer(0);
-      Module['FS_createDataFile'](
-        '/models',
-        argFilename,
-        emptyBuffer,
-        true,
-        true,
-        true
-      );
-      // alloc data on heap
-      const fileId = heapfsAlloc(argFilename, argSize, argAllocBuffer);
-      msg({ callbackId, result: { fileId } });
-    } catch (err) {
-      handleError(err);
-    }
-    return;
-  }
-
-  if (verb === 'fs.write') {
-    const argFileId = args[0];
-    const argBuffer = args[1];
-    const argOffset = args[2];
-    try {
-      const writtenBytes = heapfsWrite(argFileId, argBuffer, argOffset);
-      msg({ callbackId, result: { writtenBytes } });
-    } catch (err) {
-      handleError(err);
-    }
+    msg({ callbackId, result: null });
     return;
   }
 

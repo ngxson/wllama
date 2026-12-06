@@ -51,8 +51,7 @@ export interface RpcInitOptions {
 interface TaskParam {
   verb:
     | 'module.init'
-    | 'fs.alloc'
-    | 'fs.write'
+    | 'fs.add'
     | 'fs.read_res'
     | 'wllama.start'
     | 'wllama.action'
@@ -256,29 +255,17 @@ export class ProxyToWorker {
       callbackId: this.taskId++,
     });
 
-    // allocate all files
-    const nativeFiles: ({ id: number } & (typeof ggufFiles)[number])[] = [];
+    // without async read, the worker reads the Blob itself
     for (const file of ggufFiles) {
-      const needAllocBuffer = !this.useAsyncFile; // only alloc if mmap is used
-      const id = await this.fileAlloc(
+      await this.fileAdd(
         file.name,
         file.blob.size,
-        needAllocBuffer,
+        this.useAsyncFile ? undefined : file.blob,
         this.useAsyncFile ? getOPFSPath(file.blob) : undefined
       );
-      nativeFiles.push({ id, ...file });
       if (this.useAsyncFile) {
         this.fileBlobs.set(file.name, file.blob);
       }
-    }
-
-    // stream files (only used in non async - mmap mode)
-    if (!this.useAsyncFile) {
-      await Promise.all(
-        nativeFiles.map((file) => {
-          return this.fileWrite(file.id, file.blob);
-        })
-      );
     }
 
     return res;
@@ -352,45 +339,17 @@ export class ProxyToWorker {
 
   ///////////////////////////////////////
 
-  /**
-   * Allocate a new file in heapfs
-   * @returns fileId, to be used by fileWrite()
-   */
-  private async fileAlloc(
+  private async fileAdd(
     fileName: string,
     size: number,
-    allocBuffer: boolean,
+    blob?: Blob,
     opfsPath?: string[]
-  ): Promise<number> {
-    const result = await this.pushTask({
-      verb: 'fs.alloc',
-      args: [fileName, size, allocBuffer, opfsPath],
+  ): Promise<void> {
+    await this.pushTask({
+      verb: 'fs.add',
+      args: [fileName, size, blob, opfsPath],
       callbackId: this.taskId++,
     });
-    return result.fileId;
-  }
-
-  /**
-   * Write a Blob to heapfs
-   */
-  private async fileWrite(fileId: number, blob: Blob): Promise<void> {
-    const reader = blob.stream().getReader();
-    let offset = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const size = value.byteLength;
-      await this.pushTask(
-        {
-          verb: 'fs.write',
-          args: [fileId, value, offset],
-          callbackId: this.taskId++,
-        },
-        // @ts-ignore Type 'ArrayBufferLike' is not assignable to type 'ArrayBuffer'
-        [value.buffer]
-      );
-      offset += size;
-    }
   }
 
   private async fileReadResponse(

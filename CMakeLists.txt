@@ -26,9 +26,9 @@ set(WLLAMA_LINK_OPTIONS
     -sINITIAL_MEMORY=128MB
     -sSTACK_SIZE=5MB
     -sALLOW_MEMORY_GROWTH=1
-    -sFORCE_FILESYSTEM=1
+    -sFILESYSTEM=0 # files are handled by cpp/wllama-patch.cpp
     -sEXPORTED_FUNCTIONS=_main,_wllama_malloc,_wllama_start,_wllama_action,_wllama_exit,_wllama_debug,_wllama_rpc_serve
-    -sEXPORTED_RUNTIME_METHODS=ccall,cwrap,HEAPU8,MEMFS,FS,mmapAlloc,ENV,wasmMemory
+    -sEXPORTED_RUNTIME_METHODS=ccall,cwrap,HEAPU8,ENV,wasmMemory
     -sNO_EXIT_RUNTIME=1
     -sIMPORTED_MEMORY=1
     -sPTHREAD_POOL_SIZE=Module[\"pthreadPoolSize\"]
@@ -37,10 +37,7 @@ set(WLLAMA_LINK_OPTIONS
     -gsource-map
     --emit-symbol-map
     -Wl,--wrap,fopen
-    -Wl,--wrap,fclose
-    -Wl,--wrap,fread
-    -Wl,--wrap,fseek
-    -Wl,--wrap,ftell
+    -Wl,--wrap,remove
     -Wl,--wrap,abort
     -Wl,--wrap,ggml_graph_plan # for test-backend-ops
     -Wl,--wrap,ggml_threadpool_new
@@ -170,6 +167,16 @@ execute_process(COMMAND git rev-parse --short=7 HEAD
 set_source_files_properties(cpp/wllama.cpp PROPERTIES
     COMPILE_DEFINITIONS "LIBLLAMA_VERSION=\"b${LIBLLAMA_BUILD_NUMBER}-${LIBLLAMA_COMMIT}\"")
 target_link_libraries(wllama PRIVATE ggml llama mtmd ${CMAKE_THREAD_LIBS_INIT})
+
+# optimize for size outside of ggml: the hot path is in the ggml kernels, they keep -O3
+target_compile_options(llama PRIVATE -Os)
+target_compile_options(mtmd PRIVATE -Os)
+target_compile_options(wllama PRIVATE -Os)
+# samplers loop over the whole vocab on each token
+set_source_files_properties(llama.cpp/src/llama-sampler.cpp TARGET_DIRECTORY llama PROPERTIES COMPILE_OPTIONS -O3)
+set_source_files_properties(llama.cpp/common/sampling.cpp PROPERTIES COMPILE_OPTIONS -O3)
+# image resize
+set_source_files_properties(llama.cpp/tools/mtmd/mtmd-image.cpp TARGET_DIRECTORY mtmd PROPERTIES COMPILE_OPTIONS -O3)
 
 if (GGML_WEBGPU)
     # patches for ggml-webgpu, see "Patches" in README-dev.md
