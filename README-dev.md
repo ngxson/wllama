@@ -71,20 +71,23 @@ Upon startup, these steps are performed:
 - A web worker is spawned, the code is taken from `workers-code/generated.ts`
 - The worker loads emscripten code, sets up the environment then eventually calls the `main()` inside `wllama.cpp`. These preparation steps are injected (see `llama-cpp.js`):
     - Hooking `printf` functions
-    - Setting up HeapFS
     - Setting up communication callbacks
 
 ## File access
 
-Wllama employs some tricks to avoid making copies while reading GGUF files. The runtime uses one of these 2 mechanisms. See `workers-code/llama-cpp.js` for the implementation.
+The wasm has no emscripten FS (`-sFILESYSTEM=0`). `__wrap_fopen` in `cpp/wllama-patch.cpp` gives each file a `FILE` made with `fopencookie`:
+- `models/...`: a model file, read from JS with one of the 2 mechanisms below. The model files are read-only, and they cannot be mmap-ed (the load uses `use_mmap = false`)
+- any other path: a file in memory, for example the slot state of `saveSlotState()`. `__wrap_remove` deletes it
+
+Small reads (less than 1MB) of a model file go through a 1MB read-ahead cache in the `FILE`. This is because reading GGUF metadata frequently involves reads of less than 1KB at a time, which can become a bottleneck without caching.
+
+Before the load, action `fs.add` gives the name and size of each model file to the worker. See `workers-code/llama-cpp.js` for the implementation.
 
 Please note that wllama only accepts `Blob` as input data.
 
 ### Async file read
 
-This implementation hooks into `fopen`, `fseek` and `fread`, and forwards these calls to the main thread (via message port), where we eventually call `Blob.slice()` to read the data. Because of the asynchronous execution via `onmessage` and `postMessage`, JSPI / Asyncify is required.
-
-Upon running, action `fs.alloc` is fired to indicate that the file can be read through JSPI / Asyncify call. The actual buffer won't be allocated for the file, but only the metadata is.
+With JSPI or the compat build (Asyncify), reads are forwarded to the main thread (via message port), where we eventually call `Blob.slice()` to read the data. Because of the asynchronous execution via `onmessage` and `postMessage`, JSPI / Asyncify is required.
 
 When wasm calls `fread()`:
 - `fread()` calls `await fileRead()` in the JS context
@@ -94,32 +97,23 @@ When wasm calls `fread()`:
 
 Note:
 - While awaiting the read data, the worker should not have any other activities (a global variable is used as a guard and will raise an exception on any incoming messages)
-- The minimum read size is 1MB. If less than this amount is requested, the full 1MB block is cached for subsequent reads. This is because reading GGUF metadata frequently involves reads of less than 1KB at a time, which can become a bottleneck without caching.
 - On the JS side (`_wllama_js_file_read` in `llama-cpp.js`), the main thread is asked for 32MB at most per read: a bigger read is split in 32MB chunks. Each chunk is a new `ArrayBuffer` that is garbage once copied to the heap, so bigger chunks pile up more garbage while loading. The weights for the GPU and rpc workers are read 1MB at a time, one round trip each, so a read that follows the previous one gets a read-ahead: 8 times the read, then 4 times more each time, up to 32MB, kept for the next reads. A read somewhere else (the loader jumps between tensors) resets it and gets only what it asks for.
-- Files from the OPFS cache (`loadModelFromUrl`, `ModelManager`) are read with a sync access handle instead (`opfsRead` in `llama-cpp.js`): straight into the wasm heap, in the worker, without a `Blob` or a round trip to the main thread. `storage/opfs.ts` remembers the OPFS path of each `File` it returns, `worker.ts` sends it with `fs.alloc`, and the worker opens the file itself: Safari cannot send a `FileSystemFileHandle` to a worker. The handle is opened in `read-only` mode when needed and closed after each wasm call, so the cache can change or delete the file between calls. If it cannot be opened (another context has the file open, no sync access handles, or the file changed size), the file is read from its `Blob` as before. On a Galaxy Tab S10 FE, reads go from about 180MB/s to 1-4GB/s: LFM2.5-1.2B Q4_K_M (731MB) loads in 1.3-2.0s instead of 4.7-5.1s. On an iPhone SE 3 (Safari 27.2, compat build), LFM2-350M Q4_K_M (229MB) loads in 1.9-2.1s instead of 2.5-2.7s. llama.cpp reads the tensors of the CPU in the order the model creates them, not in file order, so a bigger read-ahead does not help the `Blob` path (#300)
-- Env var `USE_ASYNC_FILE` is used to signal from JS to wasm that we are using async file read (upon starting the module). If `USE_ASYNC_FILE` is not set, we fallback to HeapFS/mmap case (see in next section)
+- Files from the OPFS cache (`loadModelFromUrl`, `ModelManager`) are read with a sync access handle instead (`opfsRead` in `llama-cpp.js`): straight into the wasm heap, in the worker, without a `Blob` or a round trip to the main thread. `storage/opfs.ts` remembers the OPFS path of each `File` it returns, `worker.ts` sends it with `fs.add`, and the worker opens the file itself: Safari cannot send a `FileSystemFileHandle` to a worker. The handle is opened in `read-only` mode when needed and closed after each wasm call, so the cache can change or delete the file between calls. If it cannot be opened (another context has the file open, no sync access handles, or the file changed size), the file is read from its `Blob` as before. On a Galaxy Tab S10 FE, reads go from about 180MB/s to 1-4GB/s: LFM2.5-1.2B Q4_K_M (731MB) loads in 1.3-2.0s instead of 4.7-5.1s. On an iPhone SE 3 (Safari 27.2, compat build), LFM2-350M Q4_K_M (229MB) loads in 1.9-2.1s instead of 2.5-2.7s. llama.cpp reads the tensors of the CPU in the order the model creates them, not in file order, so a bigger read-ahead does not help the `Blob` path (#300)
+- Env var `USE_ASYNC_FILE` is used to signal from JS to wasm that we are using async file read (upon starting the module). If `USE_ASYNC_FILE` is not set, the wasm uses the sync file read (see in next section)
 
 Memory use while loading:
 - The reads are pulled by llama.cpp: the main thread only reads the range that `fread()` asks for, it does not stream the whole file
 - The main thread transfers the `ArrayBuffer` to the worker (no copy), then the worker copies it to the destination in the wasm heap. This is the only copy
-- So the whole file is never in the wasm heap at once (unlike HeapFS below)
+- So the whole file is never in the wasm heap at once
 - The wasm heap never shrinks: memory freed after the load goes back to malloc, not to the browser. So the peak during the load stays as page memory, keep it small
 - Tensors on the CPU stay in the wasm heap. Tensors on the GPU or on rpc workers are copied through 4 buffers of 1MB (see the `ggml_backend_dev_get_props` patch in "Patches"), then uploaded, so they do not stay in the wasm heap
 - With all layers on the GPU, the token embedding is also put on the GPU (load option `token_embd_on_gpu`), otherwise llama.cpp keeps a CPU copy for the input lookup
 
-### HeapFS
+### Sync file read
 
-HeapFS is a lightweight wrapper around emscripten's default FS driver. The main goal is to allow `mmap()` to map to existing data instead of copying it (the default emscripten behavior).
+Without JSPI and without the compat build (for example Firefox without JSPI, see `getWorkerResources()` in `wllama.ts`), the wasm cannot wait for the main thread. So `fs.add` also sends the `Blob` to the worker, and `_wllama_js_file_read_sync` in `llama-cpp.js` reads it with `FileReaderSync` (dedicated workers only), 32MB at most per read. Memory use is the same as the async file read: the whole file is never in the wasm heap.
 
-These steps are performed:
-
-- Action `fs.alloc` is fired to create the file handle and file buffer in the wasm context
-- The main thread then creates and holds a `ReadableStream` for the `Blob`
-- The main thread reads the file chunk by chunk, streaming it to the worker via `fs.write` messages
-- Once streaming is finished, the `ReadableStream` is closed
-- The model load is then triggered with `mmap = true`, and `mmap()` is wrapped to return a pointer to the correct data in the buffer allocated in step 1
-
-The main downside of this approach is that on WebGPU, even though some tensors can be offloaded to the GPU, we still need to allocate the full model in main memory. For example, a 4GB model will still occupy 4GB of main memory, even if half of the layers (~2GB) are offloaded to the GPU.
+This needs a real `Blob` (it is sent to the worker), a `Blob`-like object does not work.
 
 ## RPC workers
 
@@ -184,7 +178,7 @@ The C++ patches:
 - `abort`: print the stack trace before abort
 - `ggml_threadpool_new`, `ggml_threadpool_free`, `ggml_graph_plan`: one shared ggml threadpool, see "Threading model"
 - `mtmd_init_from_file`: record the mtmd context of the server (`shared_mctx`), TTS and realtime need it
-- `fopen`, `fclose`, `fread`, `fseek`, `ftell`: read model files from JS, see "Async file read"
+- `fopen`, `remove`: there is no emscripten FS, see "File access"
 - `llama_model_load_from_file`, `llama_model_load_from_splits`, `ggml_backend_dev_get_props`, `ggml_backend_dev_host_buffer_type`: while a model loads, report the async, events and host buffer caps for WebGPU and rpc devices, so llama.cpp uploads the weights through 4 small buffers instead of one buffer as big as the biggest tensor. The wasm heap never shrinks, so that big buffer stays as page memory after the load
 - `ggml_backend_dev_memory`, `ggml_backend_alloc_ctx_tensors_from_buft_size`, `ggml_backend_sched_reserve_size`: see "Fit on wasm32" below
 - `wgpuQueueSubmit`, `wgpuQueueOnSubmittedWorkDone`, `wgpuBufferMapAsync`, `wgpuInstanceWaitAny`: see "WebGPU queue waits" below
