@@ -92,6 +92,29 @@ test.sequential(
   }
 );
 
+test.sequential(
+  'getHFModelSource selects a default mmproj for an empty mmprojQuant',
+  async () => {
+    const net = hookNetwork();
+    net.on({ url: API_RE }).handle(() =>
+      Response.json([
+        { type: 'file', path: 'model.gguf', size: 1, oid: 'a' },
+        { type: 'file', path: 'mmproj-Q4_K_M.gguf', size: 1, oid: 'b' },
+      ])
+    );
+
+    const source = await getHFModelSource({
+      repo: REPO,
+      file: 'model.gguf',
+      mmprojQuant: '',
+    });
+    expect(source.mmprojUrl).toBe(
+      `https://huggingface.co/${REPO}/resolve/main/mmproj-Q4_K_M.gguf`
+    );
+    expect(net.requests.length).toBe(1);
+  }
+);
+
 test.sequential('getHFModelSource keeps the token in the URL', async () => {
   const net = hookNetwork();
   net.on({ url: API_RE }).fail();
