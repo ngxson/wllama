@@ -106,7 +106,9 @@ export async function getHFModelSource(
 ): Promise<ModelSource> {
   const { repo, file, quant, mmprojFile, mmprojQuant, hfToken } = config;
 
-  const files = await fetchRepoFiles(repo, hfToken);
+  // the file list is only needed to pick a file by quant
+  const needsFileList = !file || (mmprojQuant !== undefined && !mmprojFile);
+  const files = needsFileList ? await fetchRepoFiles(repo, hfToken) : [];
 
   const modelPath = file ?? selectFile(files, quant, false);
   if (!modelPath) {
