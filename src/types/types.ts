@@ -71,6 +71,17 @@ export interface LoadModelParams {
   ctx_shift?: boolean;
   cache_idle_slots?: boolean;
   n_cache_reuse?: number;
+  /**
+   * 每个 slot 最多保留多少个 context checkpoint（引擎默认 32）。
+   * 混合架构模型（SSM + 周期性全注意力）的 prefix 复用依赖它。
+   */
+  n_ctx_checkpoints?: number;
+  /**
+   * 相邻 checkpoint 之间的最小间距（token），引擎默认 8192。
+   * 会话短于这个值时 checkpoint 会被删到只剩最旧的，每次请求都要从头预填充；
+   * 设 0 关闭该间距规则（见 llama.cpp #20225）。
+   */
+  checkpoint_min_step?: number;
   lora_adapters?: {
     path?: string; // path in the wasm file system
     blob?: Blob; // or the GGUF file of the adapter

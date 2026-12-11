@@ -805,6 +805,13 @@ export class Wllama {
         offload_kqv: params.offload_kqv,
         n_batch: params.n_batch,
         n_ubatch: params.n_ubatch,
+        // Hybrid architectures (SSM + periodic full attention, e.g. Qwen3.5) rely on
+        // context checkpoints for prefix reuse. The engine evicts a checkpoint when it
+        // sits closer than `checkpoint_min_step` to the previous one; the default of
+        // 8192 means short sessions keep only the oldest checkpoint, so every request
+        // re-prefills the whole history. See llama.cpp#20225.
+        n_ctx_checkpoints: params.n_ctx_checkpoints,
+        checkpoint_min_step: params.checkpoint_min_step,
         pooling_type: params.pooling_type as string,
         rope_scaling_type: params.rope_scaling_type as string,
         rope_freq_base: params.rope_freq_base,
