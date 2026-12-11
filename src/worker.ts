@@ -108,6 +108,7 @@ export class ProxyToWorker {
   resultQueue: Task[] = [];
   busy = false; // is the work loop is running?
   private exited = false;
+  private failure?: Error;
   private exitCtrl = new AbortController(); // cancel fetches of moduleInit on exit
   worker?: Worker | undefined;
   multiThread: boolean;
@@ -239,7 +240,15 @@ export class ProxyToWorker {
     ].join(';\n\n');
     this.worker = createWorker(completeCode);
     this.worker.onmessage = this.onRecvMsg.bind(this);
-    this.worker.onerror = this.logger.error;
+    this.worker.onerror = (event: ErrorEvent) => {
+      const message =
+        typeof event.message === 'string' && event.message
+          ? event.message
+          : 'Wllama worker failed';
+      this.worker?.terminate();
+      this.worker = undefined;
+      this.abort(message, '');
+    };
 
     const res = await this.pushTask({
       verb: 'module.init',
@@ -394,6 +403,9 @@ export class ProxyToWorker {
    * Push a new task to taskQueue
    */
   private pushTask(param: TaskParam, buffers?: ArrayBuffer[]) {
+    if (this.failure) {
+      return Promise.reject(this.failure);
+    }
     return new Promise<any>((resolve, reject) => {
       if (this.exited) {
         reject(new WllamaError('The model was unloaded', 'model_not_loaded'));
@@ -447,26 +459,36 @@ export class ProxyToWorker {
     } else if (verb === 'signal.abort') {
       const [signalType, message, rawStack, originalErr] = args as [
         string,
-        string,
-        string,
+        any,
+        any,
         any,
       ];
-      if (originalErr) {
-        this.logger.error(originalErr);
-      }
-      let stack = '';
-      let newMsg = String(message).replace(
+      const rawMessage =
+        typeof message === 'string'
+          ? message
+          : typeof message?.message === 'string'
+            ? message.message
+            : 'Wllama runtime aborted';
+      let newMsg = rawMessage.replace(
         'Build with -sASSERTIONS for more info.',
         ''
       );
+      let stack = typeof rawStack === 'string' ? rawStack : '';
       if (signalType === 'abort') {
         newMsg = `(ABORT) ${newMsg}`;
-        stack = rawStack.replace(/\|/g, '\n');
-      } else if (signalType === 'exception') {
-        stack = rawStack;
+        stack = stack.replace(/\|/g, '\n');
       }
-      this.logger.error(`Stack trace (${signalType}):\n` + stack);
+      this.worker?.terminate();
+      this.worker = undefined;
       this.abort(newMsg, stack);
+      try {
+        if (originalErr) {
+          this.logger.error(originalErr);
+        }
+        this.logger.error(`Stack trace (${signalType}):\n` + stack);
+      } catch {
+        // Logging failures must not prevent worker failure settlement.
+      }
       return;
     }
 
@@ -502,6 +524,8 @@ export class ProxyToWorker {
   }
 
   private rejectAll(error: Error) {
+    this.failure = error;
+    this.busy = false;
     while (this.resultQueue.length > 0) {
       const waitingTask = this.resultQueue.pop();
       if (!waitingTask) break;

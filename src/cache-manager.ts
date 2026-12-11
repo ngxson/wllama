@@ -147,11 +147,16 @@ export class CacheManager {
   }
 
   async download(url: string, options: DownloadOptions = {}): Promise<void> {
+    options.signal?.throwIfAborted();
     const fileKey = await urlToFileName(url, '');
 
     // Fetch sha256 before the GET so we can skip the download entirely if the
     // file is already in COS (avoids opening a connection just to cancel it).
-    const sha256 = await getHFFileSHA256(url, options.headers ?? {});
+    const sha256 = await getHFFileSHA256(
+      url,
+      options.headers ?? {},
+      options.signal
+    );
     const hint = sha256 ? { sha256 } : undefined;
 
     // a partial file left by an interrupted download, continue it from here
@@ -192,6 +197,7 @@ export class CacheManager {
         const head = await fetch(url, {
           method: 'HEAD',
           ...(options.headers ? { headers: options.headers } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
         });
         const originalSize = parseInt(
           head.headers.get('content-length') ?? '0',
@@ -202,6 +208,7 @@ export class CacheManager {
           partial?.contiguous === undefined ||
           partial.contiguous === originalSize;
         if (originalSize > 0 && originalSize === cachedSize && complete) {
+          options.signal?.throwIfAborted();
           await this.writeMetadata(fileKey, {
             originalURL: url,
             originalSize,
@@ -212,6 +219,7 @@ export class CacheManager {
           return;
         }
         // size mismatch, drop the file and download it again
+        options.signal?.throwIfAborted();
         await this.sb.delete(fileKey);
         await this.sb.delete(`${PREFIX_METADATA}${fileKey}`);
       }
@@ -362,6 +370,7 @@ export class CacheManager {
           },
         });
 
+        options.signal?.throwIfAborted();
         streaming = true;
         await this.sb.write(
           fileKey,
@@ -412,7 +421,9 @@ export class CacheManager {
     if (sha256) {
       metadata.sha256 = sha256;
     }
+    options.signal?.throwIfAborted();
     await this.writeMetadata(fileKey, metadata);
+    options.signal?.throwIfAborted();
     await this.sb.delete(`${PREFIX_METADATA}${PREFIX_PARTIAL}${fileKey}`);
   }
 

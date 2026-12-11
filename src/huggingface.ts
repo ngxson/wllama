@@ -137,15 +137,18 @@ export async function getHFModelSource(
 
 export async function getHFFileSHA256(
   url: string,
-  headers: Record<string, string>
+  headers: Record<string, string>,
+  signal?: AbortSignal
 ): Promise<string | undefined> {
+  signal?.throwIfAborted();
   if (!url.includes('/resolve/')) return undefined;
   const rawUrl = url.replace('/resolve/', '/raw/');
   try {
-    const text = await fetch(rawUrl, { headers }).then((r) => r.text());
+    const text = await fetch(rawUrl, { headers, signal }).then((r) => r.text());
     const match = text.match(/^oid sha256:([0-9a-f]{64})$/m);
     return match ? match[1] : undefined;
   } catch {
+    signal?.throwIfAborted();
     return undefined;
   }
 }
