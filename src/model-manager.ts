@@ -173,7 +173,7 @@ export class Model {
     this.modelManager.logger.debug('Downloading model files:', urls);
     const nParallel =
       this.modelManager.params.parallelDownloads ?? DEFAULT_PARALLEL_DOWNLOADS;
-    const totalSize = await this.getTotalDownloadSize(urls);
+    const totalSize = await this.getTotalDownloadSize(urls, options);
     const loadedSize: number[] = [];
     const worker = async () => {
       while (works.length > 0) {
@@ -247,9 +247,19 @@ export class Model {
     return allFiles;
   }
 
-  private async getTotalDownloadSize(urls: string[]): Promise<number> {
+  private async getTotalDownloadSize(
+    urls: string[],
+    options: DownloadOptions = {}
+  ): Promise<number> {
+    options.signal?.throwIfAborted();
     const responses = await Promise.all(
-      urls.map((url) => fetch(url, { method: 'HEAD' }))
+      urls.map((url) =>
+        fetch(url, {
+          method: 'HEAD',
+          ...(options.headers ? { headers: options.headers } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+        })
+      )
     );
     const sizes = responses.map((res) =>
       Number(res.headers.get('content-length') || '0')
