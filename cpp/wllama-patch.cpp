@@ -14,12 +14,15 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "../llama.cpp/ggml/src/ggml-backend-impl.h"
+#include "gguf.h"
 #include "llama.h"
 #include "mtmd.h"
 
@@ -306,6 +309,85 @@ extern "C"
     errno = ENOENT;
     return -1;
   }
+}
+
+//
+// moe_disk: MoE experts read from the model files on demand
+//
+
+// data of a tensor in a model file
+struct moe_disk_weight
+{
+  std::string path;
+  size_t offs;
+};
+
+static std::map<std::string, moe_disk_weight> s_moe_disk_weights;
+
+// the buffer holds no memory: the base is a fake address, the experts are only read with get_tensor
+static const uintptr_t MOE_DISK_BASE = 0x1000;
+
+static void moe_disk_get_tensor(ggml_backend_buffer_t, const ggml_tensor *tensor, void *data, size_t offset, size_t size)
+{
+  auto it = s_moe_disk_weights.find(ggml_get_name(tensor));
+  if (it == s_moe_disk_weights.end())
+    GGML_ABORT("moe_disk: unknown tensor %s", ggml_get_name(tensor));
+  size_t done = 0;
+  while (done < size)
+  {
+    ssize_t n = js_file_read(it->second.path, (off_t)(it->second.offs + offset + done), size - done, (char *)data + done);
+    if (n <= 0)
+      GGML_ABORT("moe_disk: failed to read %s", ggml_get_name(tensor));
+    done += n;
+  }
+}
+
+ggml_backend_buffer_type *wllama_moe_disk_buft(const std::vector<std::string> &model_paths)
+{
+  s_moe_disk_weights.clear();
+  for (const auto &path : model_paths)
+  {
+    gguf_context *gguf = gguf_init_from_file(path.c_str(), {/*.no_alloc =*/true, /*.ctx =*/nullptr});
+    if (!gguf)
+      throw std::runtime_error("moe_disk: failed to read " + path);
+    for (int64_t i = 0; i < gguf_get_n_tensors(gguf); i++)
+      s_moe_disk_weights[gguf_get_tensor_name(gguf, i)] = {path, gguf_get_data_offset(gguf) + gguf_get_tensor_offset(gguf, i)};
+    gguf_free(gguf);
+  }
+
+  static ggml_backend_buffer_i buffer_iface = {
+      /* .free_buffer   = */ nullptr,
+      /* .get_base      = */ [](ggml_backend_buffer_t) { return (void *)MOE_DISK_BASE; },
+      /* .init_tensor   = */ nullptr,
+      /* .memset_tensor = */ [](ggml_backend_buffer_t, ggml_tensor *, uint8_t, size_t, size_t) {},
+      // the loader writes the data it read from the file, it is read again from the file when needed
+      /* .set_tensor    = */ [](ggml_backend_buffer_t, ggml_tensor *, const void *, size_t, size_t) {},
+      /* .get_tensor    = */ moe_disk_get_tensor,
+      /* .set_tensor_2d = */ nullptr,
+      /* .get_tensor_2d = */ nullptr,
+      /* .cpy_tensor    = */ nullptr,
+      /* .clear         = */ [](ggml_backend_buffer_t, uint8_t) {},
+      /* .reset         = */ nullptr,
+      /* .set_tensor_n  = */ nullptr,
+      /* .get_tensor_n  = */ nullptr,
+      /* .cpy_tensor_n  = */ nullptr,
+  };
+  static ggml_backend_buffer_type buft = {
+      /* .iface = */ {
+          /* .get_name         = */ [](ggml_backend_buffer_type_t) { return "MoEDisk"; },
+          /* .alloc_buffer     = */ [](ggml_backend_buffer_type_t buft, size_t size) { return ggml_backend_buffer_init(buft, buffer_iface, nullptr, size); },
+          /* .alloc_buffer_n   = */ nullptr,
+          /* .get_alignment    = */ [](ggml_backend_buffer_type_t) { return (size_t)32; },
+          // the fake address range must fit in 32 bits
+          /* .get_max_size     = */ [](ggml_backend_buffer_type_t) { return (size_t)1 << 30; },
+          /* .get_alloc_size   = */ nullptr,
+          /* .get_alloc_size_n = */ nullptr,
+          /* .is_host          = */ nullptr,
+      },
+      /* .device  = */ ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU),
+      /* .context = */ nullptr,
+  };
+  return &buft;
 }
 
 //

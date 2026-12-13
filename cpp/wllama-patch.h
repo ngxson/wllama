@@ -20,3 +20,12 @@ extern bool wllama_mem_kib;
 
 // memory that the fit can use on WebGPU in KiB, 0 = what the device reports
 extern size_t wllama_fit_gpu_mem;
+
+#include <string>
+#include <vector>
+
+struct ggml_backend_buffer_type;
+
+// buffer type of the MoE experts read from the model files on demand (moe_disk), it holds no memory
+// the MoE cache reads the experts with ggml_backend_tensor_get
+ggml_backend_buffer_type *wllama_moe_disk_buft(const std::vector<std::string> &model_paths);

@@ -64,6 +64,11 @@ export const GLUE_MESSAGE_PROTOTYPES: { [name: string]: GlueMessageProto } = {
         "isNullable": true
       },
       {
+        "type": "bool",
+        "name": "moe_disk",
+        "isNullable": true
+      },
+      {
         "type": "int",
         "name": "moe_cache_mib",
         "isNullable": true
@@ -1047,6 +1052,7 @@ export interface GlueMsgLoadReq {
   n_gpu_layers: number;
   token_embd_on_gpu?: boolean | undefined;
   moe_cpu?: boolean | undefined;
+  moe_disk?: boolean | undefined;
   moe_cache_mib?: number | undefined;
   rpc_mem_max?: number | undefined;
   n_ctx: number;

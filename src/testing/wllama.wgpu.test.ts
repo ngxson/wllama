@@ -195,12 +195,22 @@ test.sequential(
     const onGpu = await complete({});
     const onCpu = await complete({ moe_cpu: true });
     const cached = await complete({ moe_cpu: true, moe_cache_mib: 4 });
+    // several ubatches, the last layer has no outputs in the first ones
+    const onDisk = await complete({
+      moe_disk: true,
+      moe_cache_mib: 4,
+      n_ubatch: 2,
+    });
     expect(
       onCpu.logs.some((l) => /_exps\.weight.*overridden to CPU/.test(l))
     ).toBe(true);
     expect(cached.logs.some((l) => /MoE cache size =/.test(l))).toBe(true);
+    expect(
+      onDisk.logs.some((l) => /_exps\.weight.*overridden to MoEDisk/.test(l))
+    ).toBe(true);
     expect(onGpu.text.length).toBeGreaterThan(0);
     expect(onCpu.text).toBe(onGpu.text);
     expect(cached.text).toBe(onGpu.text);
+    expect(onDisk.text).toBe(onGpu.text);
   }
 );

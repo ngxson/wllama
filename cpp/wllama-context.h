@@ -661,7 +661,7 @@ struct wllama_context
       if (is_asr)
       {
         // the chat session has its own media marker (not the mtmd marker), tokenize from its parts
-        task.tokens = process_mtmd_chat_prompt(shared_mctx, chat_session, files, mtmd_helper_init_opt_default());
+        task.tokens = tokenize_chat_prompt(vocab, shared_mctx, chat_session, files, params.chat_input_special, mtmd_helper_init_opt_default());
       }
       else if (files.empty())
       {
@@ -1145,6 +1145,16 @@ struct wllama_context
     llama_backend_init();
     llama_numa_init(params.numa);
     const bool moe_cpu = req.moe_cpu.not_null() && req.moe_cpu.value;
+    const bool moe_disk = req.moe_disk.not_null() && req.moe_disk.value;
+    if (moe_disk)
+    {
+      if (n_rpc > 0)
+        throw std::runtime_error("moe_disk does not work with rpc workers");
+      if (params.moe_cache_size == 0)
+        throw std::runtime_error("moe_disk needs moe_cache_mib");
+      // the experts can only be read through the MoE cache, see docs/moe-cache.md of llama.cpp
+      params.n_ubatch = std::min(params.n_ubatch, 32);
+    }
     if (n_rpc > 0)
     {
       // the fit refuses tensor overrides, it can put the experts on the CPU itself
@@ -1154,7 +1164,9 @@ struct wllama_context
     }
     else
     {
-      if (moe_cpu)
+      if (moe_disk)
+        params.tensor_buft_overrides.push_back({LLM_FFN_EXPS_REGEX, wllama_moe_disk_buft(model_paths)});
+      else if (moe_cpu)
         params.tensor_buft_overrides.push_back(llm_ffn_exps_cpu_override());
       if (!req.token_embd_on_gpu.not_null() || req.token_embd_on_gpu.value)
         keep_tok_embd_on_gpu(model_paths);
