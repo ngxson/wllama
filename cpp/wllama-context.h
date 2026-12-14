@@ -661,7 +661,7 @@ struct wllama_context
       if (is_asr)
       {
         // the chat session has its own media marker (not the mtmd marker), tokenize from its parts
-        task.tokens = process_mtmd_chat_prompt(shared_mctx, chat_session, files, mtmd_helper_init_opt_default());
+        task.tokens = tokenize_chat_prompt(vocab, shared_mctx, chat_session, files, params.chat_input_special, mtmd_helper_init_opt_default());
       }
       else if (files.empty())
       {
