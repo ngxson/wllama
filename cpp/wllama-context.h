@@ -2281,6 +2281,12 @@ void server_response::remove_waiting_task_ids(const std::unordered_set<int> &id_
       queue_results.end());
 }
 
+void server_response::terminate()
+{
+  // no reader waits in wllama, recv() never blocks
+  running = false;
+}
+
 server_task_result_ptr server_response::recv(const std::unordered_set<int> &id_tasks)
 {
   // multiple requests can be in-flight, only pick results belonging to this reader
