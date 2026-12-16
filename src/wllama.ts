@@ -792,6 +792,7 @@ export class Wllama {
         n_gpu_layers: params.n_gpu_layers ?? 99999,
         token_embd_on_gpu: params.token_embd_on_gpu ?? true,
         moe_cpu: params.moe_cpu,
+        moe_disk: params.moe_disk,
         moe_cache_mib: params.moe_cache_mib,
         rpc_mem_max: rpcMemMax,
         n_ctx: params.n_ctx ?? 1024,

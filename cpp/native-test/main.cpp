@@ -21,6 +21,20 @@ size_t wllama_fit_gpu_mem = 0;
 
 #include "wllama-context.h"
 
+// moe_disk reads the model files from JS
+ggml_backend_buffer_type *wllama_moe_disk_buft(const std::vector<std::string> &)
+{
+  throw std::runtime_error("moe_disk is not supported in native-test");
+}
+
+// same as cpp/wllama.cpp, which is not built here
+std::string common_get_default_local_path(const std::string &url)
+{
+  auto f = string_split<std::string>(url, '#').front();
+  f = string_split<std::string>(f, '?').front();
+  return fs_get_cache_file(string_split<std::string>(f, '/').back()).string();
+}
+
 // common/log.cpp is excluded from the build (wllama-context.h has its own common_log), stub the rest
 #include "log.h"
 void common_log_set_file(struct common_log *, const char *) {}
