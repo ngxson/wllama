@@ -74,6 +74,8 @@ export interface LoadModelParams {
   ctx_shift?: boolean;
   cache_idle_slots?: boolean;
   n_cache_reuse?: number;
+  n_ctx_checkpoints?: number; // max context checkpoints per slot (default: 32)
+  checkpoint_min_step?: number; // min tokens between checkpoints (default: 8192, 0 = no minimum)
   lora_adapters?: {
     path?: string; // path in the wasm file system
     blob?: Blob; // or the GGUF file of the adapter

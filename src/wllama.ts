@@ -806,6 +806,8 @@ export class Wllama {
         offload_kqv: params.offload_kqv,
         n_batch: params.n_batch,
         n_ubatch: params.n_ubatch,
+        n_ctx_checkpoints: params.n_ctx_checkpoints,
+        checkpoint_min_step: params.checkpoint_min_step,
         pooling_type: params.pooling_type as string,
         rope_scaling_type: params.rope_scaling_type as string,
         rope_freq_base: params.rope_freq_base,
