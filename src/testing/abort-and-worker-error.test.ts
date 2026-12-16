@@ -174,6 +174,37 @@ describe('AbortSignal forwarding across download stages', () => {
     );
     expect(metadataKeys).toEqual([]);
   });
+
+  test('CacheManager.download removes the partial metadata if aborted while writing the final metadata', async () => {
+    const url = 'https://example.com/model.gguf';
+    const controller = new AbortController();
+    const { backend, files } = createMemoryStorage();
+    const cm = new CacheManager([backend]);
+    const metadataKey = `__metadata__${await cm.getNameFromURL(url)}`;
+    const deleted: string[] = [];
+    const origDelete = backend.delete.bind(backend);
+    backend.delete = async (key) => {
+      deleted.push(key);
+      await origDelete(key);
+    };
+    const origWrite = backend.write.bind(backend);
+    backend.write = async (key, stream, hint, offset) => {
+      await origWrite(key, stream, hint, offset);
+      if (key === metadataKey) controller.abort(makeAbortError());
+    };
+
+    globalThis.fetch = (async () =>
+      new Response(new Uint8Array([1, 2, 3, 4]), {
+        status: 200,
+        headers: { 'content-length': '4' },
+      })) as typeof fetch;
+
+    await cm.download(url, { signal: controller.signal });
+
+    expect(controller.signal.aborted).toBe(true);
+    expect(files.has(metadataKey)).toBe(true);
+    expect(deleted.some((k) => k.includes('__partial__'))).toBe(true);
+  });
 });
 
 describe('ProxyToWorker failure settlement', () => {
@@ -216,5 +247,38 @@ describe('ProxyToWorker failure settlement', () => {
 
     // Subsequent calls must fail fast with the recorded error.
     await expect(proxy.wllamaStart()).rejects.toThrow('(ABORT) out of memory');
+  });
+
+  test('a JS exception rejects pending tasks but keeps the worker', async () => {
+    const terminate = vi.fn();
+    const logger = {
+      debug: vi.fn(),
+      log: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+    };
+    const proxy = new ProxyToWorker(
+      { wasmPath: '/fake.wasm', compat: false },
+      1,
+      false,
+      logger
+    );
+    proxy.worker = { postMessage: vi.fn(), terminate } as unknown as Worker;
+    const recv = (data: any) =>
+      (proxy as unknown as { onRecvMsg: (e: MessageEvent) => void }).onRecvMsg(
+        new MessageEvent('message', { data })
+      );
+
+    const pending = proxy.wllamaStart();
+    recv({
+      verb: 'signal.abort',
+      args: ['exception', 'bad input', 'stack', null],
+    });
+    await expect(pending).rejects.toThrow('bad input');
+    expect(terminate).not.toHaveBeenCalled();
+
+    const next = proxy.wllamaStart();
+    recv({ callbackId: proxy.taskId - 1, result: '{"success":true}' });
+    await expect(next).resolves.toEqual({ success: true });
   });
 });

@@ -245,9 +245,8 @@ export class ProxyToWorker {
         typeof event.message === 'string' && event.message
           ? event.message
           : 'Wllama worker failed';
-      this.worker?.terminate();
-      this.worker = undefined;
       this.abort(message, '');
+      this.logger.error(event);
     };
 
     const res = await this.pushTask({
@@ -379,8 +378,6 @@ export class ProxyToWorker {
       );
     } catch (err) {
       this.logger.error('fileReadResponse failed, terminating worker:', err);
-      this.worker?.terminate();
-      this.worker = undefined;
       this.abort(`File read failed: ${err}`, (err as Error).stack || '');
     }
   }
@@ -403,12 +400,13 @@ export class ProxyToWorker {
    * Push a new task to taskQueue
    */
   private pushTask(param: TaskParam, buffers?: ArrayBuffer[]) {
-    if (this.failure) {
-      return Promise.reject(this.failure);
-    }
     return new Promise<any>((resolve, reject) => {
       if (this.exited) {
         reject(new WllamaError('The model was unloaded', 'model_not_loaded'));
+        return;
+      }
+      if (this.failure) {
+        reject(this.failure);
         return;
       }
       this.taskQueue.push({ resolve, reject, param, buffers });
@@ -478,9 +476,8 @@ export class ProxyToWorker {
         newMsg = `(ABORT) ${newMsg}`;
         stack = stack.replace(/\|/g, '\n');
       }
-      this.worker?.terminate();
-      this.worker = undefined;
-      this.abort(newMsg, stack);
+      // the worker can still be used after a JS exception
+      this.abort(newMsg, stack, signalType !== 'exception');
       try {
         if (originalErr) {
           this.logger.error(originalErr);
@@ -517,14 +514,20 @@ export class ProxyToWorker {
     }
   }
 
-  private abort(text: string, stack: string) {
-    this.rejectAll(
-      new WllamaRuntimeError(text.length == 0 ? '(unknown error)' : text, stack)
+  private abort(text: string, stack: string, fatal = true) {
+    const error = new WllamaRuntimeError(
+      text.length == 0 ? '(unknown error)' : text,
+      stack
     );
+    if (fatal) {
+      this.worker?.terminate();
+      this.worker = undefined;
+      this.failure ??= error; // keep the first error
+    }
+    this.rejectAll(error);
   }
 
   private rejectAll(error: Error) {
-    this.failure = error;
     this.busy = false;
     while (this.resultQueue.length > 0) {
       const waitingTask = this.resultQueue.pop();

@@ -423,7 +423,6 @@ export class CacheManager {
     }
     options.signal?.throwIfAborted();
     await this.writeMetadata(fileKey, metadata);
-    options.signal?.throwIfAborted();
     await this.sb.delete(`${PREFIX_METADATA}${PREFIX_PARTIAL}${fileKey}`);
   }
 

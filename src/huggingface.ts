@@ -144,7 +144,9 @@ export async function getHFFileSHA256(
   if (!url.includes('/resolve/')) return undefined;
   const rawUrl = url.replace('/resolve/', '/raw/');
   try {
-    const text = await fetch(rawUrl, { headers, signal }).then((r) => r.text());
+    const text = await fetch(rawUrl, { headers, signal: signal ?? null }).then(
+      (r) => r.text()
+    );
     const match = text.match(/^oid sha256:([0-9a-f]{64})$/m);
     return match ? match[1] : undefined;
   } catch {
