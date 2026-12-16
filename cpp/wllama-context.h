@@ -1165,7 +1165,11 @@ struct wllama_context
     else
     {
       if (moe_disk)
-        params.tensor_buft_overrides.push_back({LLM_FFN_EXPS_REGEX, wllama_moe_disk_buft(model_paths)});
+      {
+        // weights only, the cache does not hold the biases (gpt-oss)
+        static const std::string pattern = std::string(LLM_FFN_EXPS_REGEX) + "\\.weight$";
+        params.tensor_buft_overrides.push_back({pattern.c_str(), wllama_moe_disk_buft(model_paths)});
+      }
       else if (moe_cpu)
         params.tensor_buft_overrides.push_back(llm_ffn_exps_cpu_override());
       if (!req.token_embd_on_gpu.not_null() || req.token_embd_on_gpu.value)

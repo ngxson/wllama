@@ -3,8 +3,11 @@
 // state of the patches in wllama-patch.cpp, used by the rest of the glue
 
 #include <cstddef>
+#include <string>
+#include <vector>
 
 struct mtmd_context;
+struct ggml_backend_buffer_type;
 
 // mtmd context of the server, recorded by __wrap_mtmd_init_from_file
 extern mtmd_context *shared_mctx;
@@ -20,11 +23,6 @@ extern bool wllama_mem_kib;
 
 // memory that the fit can use on WebGPU in KiB, 0 = what the device reports
 extern size_t wllama_fit_gpu_mem;
-
-#include <string>
-#include <vector>
-
-struct ggml_backend_buffer_type;
 
 // buffer type of the MoE experts read from the model files on demand (moe_disk), it holds no memory
 // the MoE cache reads the experts with ggml_backend_tensor_get
