@@ -108,6 +108,7 @@ export class ProxyToWorker {
   resultQueue: Task[] = [];
   busy = false; // is the work loop is running?
   private exited = false;
+  private failure?: Error;
   private exitCtrl = new AbortController(); // cancel fetches of moduleInit on exit
   worker?: Worker | undefined;
   multiThread: boolean;
@@ -239,7 +240,14 @@ export class ProxyToWorker {
     ].join(';\n\n');
     this.worker = createWorker(completeCode);
     this.worker.onmessage = this.onRecvMsg.bind(this);
-    this.worker.onerror = this.logger.error;
+    this.worker.onerror = (event: ErrorEvent) => {
+      const message =
+        typeof event.message === 'string' && event.message
+          ? event.message
+          : 'Wllama worker failed';
+      this.abort(message, '');
+      this.logger.error(event);
+    };
 
     const res = await this.pushTask({
       verb: 'module.init',
@@ -370,8 +378,6 @@ export class ProxyToWorker {
       );
     } catch (err) {
       this.logger.error('fileReadResponse failed, terminating worker:', err);
-      this.worker?.terminate();
-      this.worker = undefined;
       this.abort(`File read failed: ${err}`, (err as Error).stack || '');
     }
   }
@@ -397,6 +403,10 @@ export class ProxyToWorker {
     return new Promise<any>((resolve, reject) => {
       if (this.exited) {
         reject(new WllamaError('The model was unloaded', 'model_not_loaded'));
+        return;
+      }
+      if (this.failure) {
+        reject(this.failure);
         return;
       }
       this.taskQueue.push({ resolve, reject, param, buffers });
@@ -447,26 +457,35 @@ export class ProxyToWorker {
     } else if (verb === 'signal.abort') {
       const [signalType, message, rawStack, originalErr] = args as [
         string,
-        string,
-        string,
+        any,
+        any,
         any,
       ];
-      if (originalErr) {
-        this.logger.error(originalErr);
-      }
-      let stack = '';
-      let newMsg = String(message).replace(
+      const rawMessage =
+        typeof message === 'string'
+          ? message
+          : typeof message?.message === 'string'
+            ? message.message
+            : 'Wllama runtime aborted';
+      let newMsg = rawMessage.replace(
         'Build with -sASSERTIONS for more info.',
         ''
       );
+      let stack = typeof rawStack === 'string' ? rawStack : '';
       if (signalType === 'abort') {
         newMsg = `(ABORT) ${newMsg}`;
-        stack = rawStack.replace(/\|/g, '\n');
-      } else if (signalType === 'exception') {
-        stack = rawStack;
+        stack = stack.replace(/\|/g, '\n');
       }
-      this.logger.error(`Stack trace (${signalType}):\n` + stack);
-      this.abort(newMsg, stack);
+      // the worker can still be used after a JS exception
+      this.abort(newMsg, stack, signalType !== 'exception');
+      try {
+        if (originalErr) {
+          this.logger.error(originalErr);
+        }
+        this.logger.error(`Stack trace (${signalType}):\n` + stack);
+      } catch {
+        // Logging failures must not prevent worker failure settlement.
+      }
       return;
     }
 
@@ -495,13 +514,21 @@ export class ProxyToWorker {
     }
   }
 
-  private abort(text: string, stack: string) {
-    this.rejectAll(
-      new WllamaRuntimeError(text.length == 0 ? '(unknown error)' : text, stack)
+  private abort(text: string, stack: string, fatal = true) {
+    const error = new WllamaRuntimeError(
+      text.length == 0 ? '(unknown error)' : text,
+      stack
     );
+    if (fatal) {
+      this.worker?.terminate();
+      this.worker = undefined;
+      this.failure ??= error; // keep the first error
+    }
+    this.rejectAll(error);
   }
 
   private rejectAll(error: Error) {
+    this.busy = false;
     while (this.resultQueue.length > 0) {
       const waitingTask = this.resultQueue.pop();
       if (!waitingTask) break;
