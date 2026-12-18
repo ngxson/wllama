@@ -719,6 +719,17 @@ export class Wllama {
         .slice(loraBlobs.length)
         .map((f) => ({ path: `/models/${f.name}`, scale: 1 })),
     ];
+    // glue sends it as int32, a bigger value would wrap before the native check
+    const moeCacheMib = params.moe_cache_mib;
+    if (
+      moeCacheMib !== undefined &&
+      (!Number.isInteger(moeCacheMib) || moeCacheMib < 0 || moeCacheMib > 4095)
+    ) {
+      throw new WllamaError(
+        `Invalid moe_cache_mib: ${moeCacheMib}, expected 0 to 4095`,
+        'load_error'
+      );
+    }
 
     // initialize the worker
     const workerResources = this.getWorkerResources();
