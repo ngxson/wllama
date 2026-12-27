@@ -269,6 +269,10 @@ test.sequential('can load again after the load action throws', async () => {
       wllama.loadModelFromUrl(TINY_MODEL, { moe_cache_mib: 4096 })
     ).rejects.toThrow('Invalid moe_cache_mib');
     expect(wllama.isModelLoaded()).toBe(false);
+    // 2^32 + 4 would wrap to 4 in the int32 glue field
+    await expect(
+      wllama.loadModelFromUrl(TINY_MODEL, { moe_cache_mib: 2 ** 32 + 4 })
+    ).rejects.toThrow('Invalid moe_cache_mib');
     await wllama.loadModelFromUrl(TINY_MODEL);
     expect(wllama.isModelLoaded()).toBe(true);
   } finally {
