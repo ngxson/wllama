@@ -824,7 +824,7 @@ struct wllama_context
     wllama_mem_kib = true;
     try
     {
-      for (const auto &d : common_get_device_memory_data(params.model.get_paths(), &mparams, &cparams, res.devs, n_layer, n_layer_skip, n_ctx_train, n_expert, GGML_LOG_LEVEL_ERROR))
+      for (const auto &d : common_get_device_memory_data(params.model.get_paths(), &mparams, &cparams, res.devs, n_layer, n_layer_skip, n_ctx_train, n_expert, nullptr, GGML_LOG_LEVEL_ERROR))
       {
         res.kib.push_back(d.model + d.context + d.compute);
       }
@@ -1447,7 +1447,8 @@ struct wllama_context
     decision_request dreq;
     dreq.questions = decision.parse_questions(body, false);
     const auto &questions = dreq.questions;
-    const size_t set_size = decision.set_size(questions);
+    const auto dparams = decision.parse_params(body);
+    auto set_ends = decision.split_sets(questions, dparams);
 
     std::vector<raw_buffer> files;
     const json state = decision.prepare_state(decision.parse_state(body, files));
@@ -1459,7 +1460,7 @@ struct wllama_context
     auto rd = std::make_unique<server_response_reader>(ctx_server.get_response_reader());
 
     // same as post_systemone of llama-server: one task per variant of each question, or one task for all the questions, or per packed set
-    dreq.is_packed = decision.is_joint() || set_size > 0;
+    dreq.is_packed = decision.is_joint() || !set_ends.empty();
     std::vector<server_task> tasks;
     if (decision.is_joint())
     {
@@ -1468,11 +1469,11 @@ struct wllama_context
       decision.fill_task_joint(state, questions, files, nullptr, mtmd_helper_init_opt_default(), task);
       tasks.push_back(std::move(task));
     }
-    else if (set_size > 0)
+    else if (!set_ends.empty())
     {
-      for (size_t i = 0; i < questions.size(); i += set_size)
+      for (size_t i = 0; i < set_ends.size(); i++)
       {
-        const std::vector<server_decision_question> set(questions.begin() + i, questions.begin() + std::min(questions.size(), i + set_size));
+        const std::vector<server_decision_question> set(questions.begin() + (i == 0 ? 0 : set_ends[i - 1]), questions.begin() + set_ends[i]);
         server_task task = server_task(SERVER_TASK_TYPE_DECISION);
         task.id = rd->get_new_id();
         decision.fill_task_set(state, set, files, nullptr, mtmd_helper_init_opt_default(), task);
@@ -2211,20 +2212,20 @@ void server_queue::defer(server_task &&task)
   queue_tasks_deferred.push_back(std::move(task));
 }
 
-void server_queue::pop_deferred_task(int id_slot)
+void server_queue::pop_deferred_tasks(int id_slot)
 {
   if (queue_tasks_deferred.empty())
   {
     return;
   }
-  auto it = std::find_if(queue_tasks_deferred.begin(), queue_tasks_deferred.end(), [id_slot](const server_task &task)
-                         { return task.id_slot == id_slot; });
-  if (it == queue_tasks_deferred.end())
+  const auto it = std::find_if(queue_tasks_deferred.begin(), queue_tasks_deferred.end(), [id_slot](const server_task &task)
+                               { return task.id_slot == id_slot; });
+  if (it != queue_tasks_deferred.end())
   {
-    it = queue_tasks_deferred.begin();
+    std::rotate(queue_tasks_deferred.begin(), it, std::next(it));
   }
-  queue_tasks.emplace_front(std::move(*it));
-  queue_tasks_deferred.erase(it);
+  queue_tasks.insert(queue_tasks.begin(), std::make_move_iterator(queue_tasks_deferred.begin()), std::make_move_iterator(queue_tasks_deferred.end()));
+  queue_tasks_deferred.clear();
 }
 
 void server_queue::wait_until_no_sleep()
